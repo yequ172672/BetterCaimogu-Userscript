@@ -1,0 +1,17 @@
+{
+  "name": "better-caimogu-userscript",
+  "version": "1.2.1",
+  "description": "踩蘑菇社区 (caimogu.cc) 油猴增强脚本：超限图片自动压缩、重复回帖折叠、发帖多模板、红点屏蔽与钱包今日收入统计",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yequ172672/BetterCaimogu-Userscript.git"
+  },
+  "scripts": {
+    "check": "node --check better-caimogu.user.js",
+    "test": "node --test test/better-caimogu.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
