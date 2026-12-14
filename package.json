@@ -1,6 +1,6 @@
 {
   "name": "better-caimogu-userscript",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "踩蘑菇社区 (caimogu.cc) 油猴增强脚本：超限图片自动压缩、重复回帖折叠、发帖多模板、红点屏蔽与钱包今日收入统计",
   "license": "MIT",
   "repository": {

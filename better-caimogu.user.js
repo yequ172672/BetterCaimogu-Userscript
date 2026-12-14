@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BetterCaimogu 助手（踩蘑菇社区增强）
 // @namespace    https://github.com/yequ172672/BetterCaimogu-Userscript
-// @version      1.2.1
+// @version      1.2.2
 // @description  针对踩蘑菇社区 (caimogu.cc)：1) 发帖/回帖超限图片高质量自动压缩；2) 评论区重复回帖与楼中楼折叠；3) 发帖页自定义多模板保存与一键填入；4) 屏蔽点赞/关注红点并自动已读；5) 钱包页今日收入统计与顶栏通知栏简略收入条。
 // @author       yequ172672
 // @license      MIT
@@ -1337,39 +1337,139 @@
   }
 
   function createTemplateStore(gmGet, gmSet, storage) {
-    function readRaw() {
-      let data = null;
-      try {
-        if (typeof gmGet === 'function') {
-          data = gmGet(TEMPLATES_STORAGE_KEY, null);
-        } else if (storage) {
-          const raw = storage.getItem(TEMPLATES_STORAGE_KEY);
-          data = raw ? JSON.parse(raw) : null;
-        }
-      } catch (_) {
-        data = null;
-      }
+    function parseEnvelope(raw) {
+      let data = raw;
+      if (data === null || data === undefined || data === '') return null;
       if (typeof data === 'string') {
         try {
           data = JSON.parse(data);
         } catch (_) {
-          data = null;
+          return null;
         }
       }
-      return Array.isArray(data) ? data : [];
+      if (Array.isArray(data)) {
+        let maxTs = 0;
+        for (const item of data) {
+          if (item && typeof item === 'object') {
+            const ts = Number(item.updatedAt);
+            if (Number.isFinite(ts) && ts > maxTs) maxTs = ts;
+          }
+        }
+        return {
+          v: 1,
+          updatedAt: data.length > 0 ? Math.max(1, maxTs) : 0,
+          items: data,
+        };
+      }
+      if (data && typeof data === 'object' && Array.isArray(data.items)) {
+        const ts = Number(data.updatedAt);
+        return {
+          v: Number.isFinite(Number(data.v)) ? Number(data.v) : 2,
+          updatedAt: Number.isFinite(ts) ? ts : (data.items.length > 0 ? 1 : 0),
+          items: data.items,
+        };
+      }
+      return null;
     }
 
-    function writeRaw(list) {
+    function readFromGm() {
+      if (typeof gmGet !== 'function') return null;
       try {
-        if (typeof gmSet === 'function') {
-          gmSet(TEMPLATES_STORAGE_KEY, list);
-        } else if (storage) {
-          storage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(list));
-        }
+        return parseEnvelope(gmGet(TEMPLATES_STORAGE_KEY, null));
       } catch (_) {
-        // Ignore storage write errors in restricted contexts
+        return null;
       }
-      return list;
+    }
+
+    function readFromLocalStorage() {
+      if (!storage || typeof storage.getItem !== 'function') return null;
+      try {
+        return parseEnvelope(storage.getItem(TEMPLATES_STORAGE_KEY));
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function writeToGm(envelope) {
+      if (typeof gmSet !== 'function') return { attempted: false, ok: false };
+      try {
+        gmSet(TEMPLATES_STORAGE_KEY, envelope);
+        return { attempted: true, ok: true };
+      } catch (err) {
+        return { attempted: true, ok: false, error: err };
+      }
+    }
+
+    function writeToLocalStorage(envelope) {
+      if (!storage || typeof storage.setItem !== 'function') return { attempted: false, ok: false };
+      try {
+        storage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(envelope));
+        return { attempted: true, ok: true };
+      } catch (err) {
+        return { attempted: true, ok: false, error: err };
+      }
+    }
+
+    function readState() {
+      const gmState = readFromGm();
+      const lsState = readFromLocalStorage();
+
+      if (!gmState && !lsState) {
+        return { updatedAt: 0, items: [] };
+      }
+      if (gmState && !lsState) {
+        if (gmState.items.length > 0 || gmState.v >= 2) {
+          writeToLocalStorage({ v: 2, updatedAt: gmState.updatedAt, items: gmState.items });
+        }
+        return { updatedAt: gmState.updatedAt, items: gmState.items };
+      }
+      if (!gmState && lsState) {
+        if (lsState.items.length > 0 || lsState.v >= 2) {
+          writeToGm({ v: 2, updatedAt: lsState.updatedAt, items: lsState.items });
+        }
+        return { updatedAt: lsState.updatedAt, items: lsState.items };
+      }
+
+      if (gmState.updatedAt > lsState.updatedAt) {
+        writeToLocalStorage({ v: 2, updatedAt: gmState.updatedAt, items: gmState.items });
+        return { updatedAt: gmState.updatedAt, items: gmState.items };
+      }
+      if (lsState.updatedAt > gmState.updatedAt) {
+        writeToGm({ v: 2, updatedAt: lsState.updatedAt, items: lsState.items });
+        return { updatedAt: lsState.updatedAt, items: lsState.items };
+      }
+
+      if (lsState.items.length > gmState.items.length) {
+        writeToGm({ v: 2, updatedAt: lsState.updatedAt, items: lsState.items });
+        return { updatedAt: lsState.updatedAt, items: lsState.items };
+      }
+      if (gmState.items.length > lsState.items.length) {
+        writeToLocalStorage({ v: 2, updatedAt: gmState.updatedAt, items: gmState.items });
+        return { updatedAt: gmState.updatedAt, items: gmState.items };
+      }
+
+      return { updatedAt: gmState.updatedAt, items: gmState.items };
+    }
+
+    function writeState(items, updatedAt) {
+      const envelope = {
+        v: 2,
+        updatedAt: Number.isFinite(Number(updatedAt)) ? Number(updatedAt) : Date.now(),
+        items,
+      };
+      const gmRes = writeToGm(envelope);
+      const lsRes = writeToLocalStorage(envelope);
+      if (!gmRes.ok && !lsRes.ok) {
+        if (!gmRes.attempted && !lsRes.attempted) {
+          throw new Error('没有可用的本地存储，模板无法持久保存');
+        }
+        const reason =
+          (lsRes.error && lsRes.error.message) ||
+          (gmRes.error && gmRes.error.message) ||
+          '写入失败';
+        throw new Error(`模板保存失败：${reason}`);
+      }
+      return envelope;
     }
 
     function normalizeTemplate(item) {
@@ -1396,42 +1496,52 @@
       };
     }
 
-    function list() {
-      return readRaw()
+    function normalizeItems(rawItems) {
+      return rawItems
         .map(normalizeTemplate)
         .filter(Boolean)
         .sort((a, b) => b.updatedAt - a.updatedAt);
     }
 
+    function list() {
+      return normalizeItems(readState().items);
+    }
+
     function saveNew(payload) {
-      const normalized = normalizeTemplate(Object.assign({}, payload, { id: null, updatedAt: Date.now() }));
+      const current = readState();
+      const nextTs = Math.max(Date.now(), Number(current.updatedAt || 0) + 1);
+      const normalized = normalizeTemplate(Object.assign({}, payload, { id: null, updatedAt: nextTs }));
       if (!normalized) throw new Error('模板名称不能为空');
-      const items = list();
+      const items = normalizeItems(current.items);
       items.unshift(normalized);
-      writeRaw(items);
+      writeState(items, nextTs);
       return normalized;
     }
 
     function update(id, patch) {
       const targetId = String(id || '').trim();
-      const items = list();
+      const current = readState();
+      const items = normalizeItems(current.items);
       const idx = items.findIndex((t) => t.id === targetId);
       if (idx < 0) return null;
+      const nextTs = Math.max(Date.now(), Number(current.updatedAt || 0) + 1);
       const updated = normalizeTemplate(
-        Object.assign({}, items[idx], patch || {}, { id: targetId, updatedAt: Date.now() })
+        Object.assign({}, items[idx], patch || {}, { id: targetId, updatedAt: nextTs })
       );
       if (!updated) throw new Error('模板名称不能为空');
       items[idx] = updated;
-      writeRaw(items);
+      writeState(items, nextTs);
       return updated;
     }
 
     function remove(id) {
       const targetId = String(id || '').trim();
-      const items = list();
+      const current = readState();
+      const items = normalizeItems(current.items);
       const filtered = items.filter((t) => t.id !== targetId);
       if (filtered.length === items.length) return false;
-      writeRaw(filtered);
+      const nextTs = Math.max(Date.now(), Number(current.updatedAt || 0) + 1);
+      writeState(filtered, nextTs);
       return true;
     }
 
@@ -1453,7 +1563,8 @@
           : null;
       if (!arr) throw new Error('模板 JSON 必须为数组');
 
-      const current = list();
+      const currentState = readState();
+      const current = normalizeItems(currentState.items);
       const byId = new Map(current.map((t) => [t.id, t]));
       let importedCount = 0;
       for (const raw of arr) {
@@ -1463,7 +1574,8 @@
         importedCount += 1;
       }
       const merged = Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
-      writeRaw(merged);
+      const nextTs = Math.max(Date.now(), Number(currentState.updatedAt || 0) + 1);
+      writeState(merged, nextTs);
       return { importedCount, total: merged.length };
     }
 
@@ -2018,7 +2130,16 @@
     const gmAddStyle = env.gmAddStyle ?? (typeof GM_addStyle === 'function' ? GM_addStyle : null);
     const gmRegisterMenu = env.gmRegisterMenu ?? (typeof GM_registerMenuCommand === 'function' ? GM_registerMenuCommand : null);
 
-    const storage = win && win.localStorage ? win.localStorage : null;
+    let storage = null;
+    try {
+      storage = (pageWin && pageWin.localStorage) || (win && win.localStorage) || null;
+    } catch (_) {
+      try {
+        storage = win && win.localStorage ? win.localStorage : null;
+      } catch (__) {
+        storage = null;
+      }
+    }
     const configStore = createConfigStore(gmGet, gmSet, storage);
     const templateStore = createTemplateStore(gmGet, gmSet, storage);
     const incomeCacheStore = createIncomeCacheStore(gmGet, gmSet, storage);
@@ -2406,10 +2527,14 @@
         if (win && typeof win.confirm === 'function' && !win.confirm(`确定用当前编辑器内容覆盖模板「${existing.name}」吗？`)) {
           return;
         }
-        const updated = templateStore.update(targetId, readCurrentEditorState());
-        if (updated) {
-          refreshSelect(updated.id);
-          toast.show(`已更新模板：${updated.name}`, 'success');
+        try {
+          const updated = templateStore.update(targetId, readCurrentEditorState());
+          if (updated) {
+            refreshSelect(updated.id);
+            toast.show(`已更新模板：${updated.name}`, 'success');
+          }
+        } catch (err) {
+          toast.show(err.message || '更新模板失败', 'error');
         }
       });
 
@@ -2533,9 +2658,13 @@
             renameBtn.addEventListener('click', () => {
               const nextName = win && typeof win.prompt === 'function' ? win.prompt('请输入新名称：', tpl.name) : null;
               if (!nextName || !nextName.trim()) return;
-              templateStore.update(tpl.id, { name: nextName.trim() });
-              refreshSelect(tpl.id);
-              renderRows();
+              try {
+                templateStore.update(tpl.id, { name: nextName.trim() });
+                refreshSelect(tpl.id);
+                renderRows();
+              } catch (err) {
+                toast.show(err.message || '重命名失败', 'error');
+              }
             });
 
             const delBtn = doc.createElement('button');
@@ -2543,10 +2672,14 @@
             delBtn.className = 'cmg-tpl-btn cmg-tpl-btn--danger';
             delBtn.textContent = '删除';
             delBtn.addEventListener('click', () => {
-              templateStore.remove(tpl.id);
-              refreshSelect();
-              renderRows();
-              toast.show(`已删除模板：${tpl.name}`, 'info');
+              try {
+                templateStore.remove(tpl.id);
+                refreshSelect();
+                renderRows();
+                toast.show(`已删除模板：${tpl.name}`, 'info');
+              } catch (err) {
+                toast.show(err.message || '删除模板失败', 'error');
+              }
             });
 
             acts.appendChild(useBtn);

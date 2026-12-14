@@ -1618,3 +1618,204 @@ test('income cache store enforces today/past TTLs, prunes old dates, and avoids 
   assert.equal(fetchCalls, 8);
   app2.destroy();
 });
+
+test('template store dual-writes to GM storage and localStorage with cross-store recovery and monotonic deletes', () => {
+  const KEY = 'better_caimogu_post_templates_v1';
+
+  function makeLocalStorage() {
+    const map = new Map();
+    return {
+      map,
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        map.set(k, String(v));
+      },
+      clear: () => map.clear(),
+    };
+  }
+
+  // 1. Dual-write envelope { v: 2, updatedAt, items } to both GM and localStorage
+  const gmMap = new Map();
+  const ls = makeLocalStorage();
+  const store1 = userscript.createTemplateStore(
+    (k, def) => (gmMap.has(k) ? gmMap.get(k) : def),
+    (k, v) => gmMap.set(k, v),
+    ls
+  );
+  const saved = store1.saveNew({ name: '持久模板A', title: '标题A', contentHtml: '<p>正文A</p>' });
+  assert.equal(store1.list().length, 1);
+
+  const gmEnv = gmMap.get(KEY);
+  const lsEnv = JSON.parse(ls.getItem(KEY));
+  assert.equal(gmEnv.v, 2);
+  assert.equal(lsEnv.v, 2);
+  assert.ok(Number.isFinite(gmEnv.updatedAt) && gmEnv.updatedAt > 0);
+  assert.equal(gmEnv.updatedAt, lsEnv.updatedAt);
+  assert.equal(gmEnv.items.length, 1);
+  assert.equal(lsEnv.items[0].name, '持久模板A');
+
+  // 2. Recovery from localStorage when GM_getValue returns null (browser restart / namespace migration)
+  gmMap.clear();
+  const storeAfterGmLoss = userscript.createTemplateStore(
+    (k, def) => (gmMap.has(k) ? gmMap.get(k) : def),
+    (k, v) => gmMap.set(k, v),
+    ls
+  );
+  const recoveredFromLs = storeAfterGmLoss.list();
+  assert.equal(recoveredFromLs.length, 1);
+  assert.equal(recoveredFromLs[0].id, saved.id);
+  assert.equal(gmMap.get(KEY).items.length, 1, 'should auto-heal GM storage from localStorage');
+
+  // 3. Recovery from GM storage when localStorage is wiped
+  ls.clear();
+  const storeAfterLsLoss = userscript.createTemplateStore(
+    (k, def) => (gmMap.has(k) ? gmMap.get(k) : def),
+    (k, v) => gmMap.set(k, v),
+    ls
+  );
+  const recoveredFromGm = storeAfterLsLoss.list();
+  assert.equal(recoveredFromGm.length, 1);
+  assert.equal(recoveredFromGm[0].id, saved.id);
+  assert.equal(JSON.parse(ls.getItem(KEY)).items.length, 1, 'should auto-heal localStorage from GM storage');
+
+  // 4. Monotonic updatedAt prevents deleted templates from resurrecting when one store is stale
+  const staleLsSnapshot = ls.getItem(KEY);
+  assert.equal(storeAfterLsLoss.remove(saved.id), true);
+  assert.equal(storeAfterLsLoss.list().length, 0);
+  ls.setItem(KEY, staleLsSnapshot); // Simulate stale localStorage carrying old pre-delete item
+  const storeAfterDeleteSync = userscript.createTemplateStore(
+    (k, def) => (gmMap.has(k) ? gmMap.get(k) : def),
+    (k, v) => gmMap.set(k, v),
+    ls
+  );
+  assert.equal(storeAfterDeleteSync.list().length, 0, 'deleted template must not resurrect from stale localStorage');
+  assert.equal(JSON.parse(ls.getItem(KEY)).items.length, 0, 'stale localStorage should be healed to empty');
+
+  // 5. Legacy v1.2.1 plain Array compatibility and migration
+  const legacyGm = new Map([[KEY, [{ id: 'tpl_legacy', name: '旧版数组模板', title: '旧标题', contentHtml: '<p>old</p>', updatedAt: 1700000000000 }]]]);
+  const legacyLs = makeLocalStorage();
+  const legacyStore = userscript.createTemplateStore(
+    (k, def) => (legacyGm.has(k) ? legacyGm.get(k) : def),
+    (k, v) => legacyGm.set(k, v),
+    legacyLs
+  );
+  const legacyList = legacyStore.list();
+  assert.equal(legacyList.length, 1);
+  assert.equal(legacyList[0].name, '旧版数组模板');
+  assert.equal(JSON.parse(legacyLs.getItem(KEY)).v, 2, 'legacy array should auto-heal companion store as v2 envelope');
+
+  // 6. Explicit error when all configured stores fail; resilience when only one store fails
+  const brokenBothStore = userscript.createTemplateStore(
+    () => null,
+    () => {
+      throw new Error('GM write failed');
+    },
+    {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    }
+  );
+  assert.throws(() => brokenBothStore.saveNew({ name: '失败测试' }), /模板保存失败/);
+
+  const noBackendStore = userscript.createTemplateStore(null, null, null);
+  assert.throws(() => noBackendStore.saveNew({ name: '无存储测试' }), /没有可用的本地存储/);
+
+  const partialGmOnlyMem = new Map();
+  const partialStore = userscript.createTemplateStore(
+    (k, def) => (partialGmOnlyMem.has(k) ? partialGmOnlyMem.get(k) : def),
+    (k, v) => partialGmOnlyMem.set(k, v),
+    {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    }
+  );
+  const savedPartial = partialStore.saveNew({ name: '降级可用模板', title: '仅GM成功' });
+  assert.equal(savedPartial.name, '降级可用模板');
+  assert.equal(partialStore.list().length, 1);
+});
+
+test('createUserscriptApp falls back to pageWin.localStorage (unsafeWindow) for template persistence', () => {
+  const KEY = 'better_caimogu_post_templates_v1';
+  const pageStorageMap = new Map();
+  const pageLs = {
+    getItem: (k) => (pageStorageMap.has(k) ? pageStorageMap.get(k) : null),
+    setItem: (k, v) => {
+      pageStorageMap.set(k, String(v));
+    },
+  };
+
+  function makePublishDom() {
+    const dom = createMiniDom();
+    const { doc, el } = dom;
+    doc.documentElement = el('html');
+    doc.head = el('head');
+    doc.body = el('body');
+    const titleEl = el('div', { id: 'title' }, ['测试标题']);
+    const qlEditor = el('div', { class: 'ql-editor' });
+    qlEditor.innerHTML = '<p>测试正文</p>';
+    const editorHost = el('div', { class: 'editor', id: 'editor' }, [qlEditor]);
+    const editorContainer = el('div', { class: 'editor-container block' }, [
+      el('div', { class: 'title' }, [titleEl]),
+      editorHost,
+    ]);
+    doc.body.appendChild(editorContainer);
+    doc.addEventListener = () => {};
+    doc.removeEventListener = () => {};
+    doc.querySelector = (sel) => doc.body.querySelector(sel);
+    doc.querySelectorAll = (sel) => doc.body.querySelectorAll(sel);
+    return { doc };
+  }
+
+  // Simulated session 1: win has no localStorage (sandboxed), prompt returns template name, GM loses data after restart
+  const gmMem1 = new Map();
+  const dom1 = makePublishDom();
+  const app1 = userscript.createUserscriptApp({
+    win: {
+      location: { pathname: '/post/publish', href: 'https://www.caimogu.cc/post/publish' },
+      prompt: () => '跨重启模板',
+      alert: () => {},
+    },
+    pageWin: {
+      location: { pathname: '/post/publish', href: 'https://www.caimogu.cc/post/publish' },
+      localStorage: pageLs,
+    },
+    doc: dom1.doc,
+    gmGet: (k, def) => (gmMem1.has(k) ? gmMem1.get(k) : def),
+    gmSet: (k, v) => gmMem1.set(k, v),
+    gmAddStyle: () => {},
+    gmRegisterMenu: () => {},
+  });
+  app1.init();
+  const saveBtn = dom1.doc.querySelectorAll('.cmg-tpl-btn').find((b) => b.textContent === '存为新模板');
+  assert.ok(saveBtn, 'expected 存为新模板 button');
+  saveBtn.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
+  app1.destroy();
+
+  assert.ok(pageStorageMap.has(KEY), 'template must be written to pageWin.localStorage');
+
+  // Simulated session 2 after browser restart: GM storage is empty, only pageWin.localStorage survives
+  const gmMem2 = new Map();
+  const dom2 = makePublishDom();
+  const app2 = userscript.createUserscriptApp({
+    win: {
+      location: { pathname: '/post/publish', href: 'https://www.caimogu.cc/post/publish' },
+    },
+    pageWin: {
+      location: { pathname: '/post/publish', href: 'https://www.caimogu.cc/post/publish' },
+      localStorage: pageLs,
+    },
+    doc: dom2.doc,
+    gmGet: (k, def) => (gmMem2.has(k) ? gmMem2.get(k) : def),
+    gmSet: (k, v) => gmMem2.set(k, v),
+    gmAddStyle: () => {},
+    gmRegisterMenu: () => {},
+  });
+  app2.init();
+  const options = dom2.doc.querySelectorAll('.cmg-tpl-select option');
+  assert.equal(options.some((o) => o.textContent === '跨重启模板'), true, 'should recover template dropdown item from pageWin.localStorage');
+  app2.destroy();
+});
